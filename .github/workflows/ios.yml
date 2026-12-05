@@ -1,0 +1,146 @@
+name: iOS build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['*.zip', '*.md', 'docs/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate the project
+        run: |
+          # Works wherever the files landed: unpacks a zip left at the root, or lifts a nested project folder to the root.
+          shopt -s nullglob
+          for z in *.zip; do
+            tmp=$(mktemp -d); unzip -q -o "$z" -d "$tmp"; rm -rf "$tmp/__MACOSX"
+            top=$(find "$tmp" -mindepth 1 -maxdepth 1)
+            if [ "$(echo "$top" | wc -l)" -eq 1 ] && [ -d "$top" ]; then src="$top"; else src="$tmp"; fi
+            rsync -a --exclude='.git/' --exclude='.github/' "$src"/ ./
+          done
+          if [ ! -f Core/Package.swift ]; then
+            pkg=$(find . -maxdepth 4 -path ./.git -prune -o -name Package.swift -path '*/Core/*' -print | head -1)
+            if [ -n "$pkg" ]; then
+              root=$(dirname "$(dirname "$pkg")")
+              echo "Project found in $root, lifting it to the root"
+              rsync -a --exclude='.git/' --exclude='.github/' "$root"/ ./
+            fi
+          fi
+          if [ ! -f Core/Package.swift ] || [ ! -f project.yml ]; then
+            echo "::error::Core/Package.swift or project.yml is missing from the repository. Files at the root:"
+            ls -la; find . -maxdepth 3 -not -path './.git*' | head -80
+            exit 1
+          fi
+          ls
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Core tests (signature, hash, parsers, compare, flowchart, voice, log)
+        working-directory: Core
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee ../core-test.log
+
+      - name: Generate the Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build the app for iPhone (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project UniversityLectureHall.xcodeproj \
+            -scheme UniversityLectureHall \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log
+
+      - name: Package the unsigned IPA
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          test -n "$APP"
+          rm -rf Payload ULH-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry ULH-unsigned.ipa Payload
+          ls -l ULH-unsigned.ipa
+          shasum -a 256 ULH-unsigned.ipa | tee ULH-unsigned.ipa.sha256
+
+      - name: Write the AltStore / SideStore source
+        run: |
+          python3 - <<'PY'
+          import json, os, datetime
+          repo = os.environ["GITHUB_REPOSITORY"]
+          owner = repo.split("/")[0]
+          base = f"https://github.com/{repo}/releases/download/latest"
+          ver = "1.0." + os.environ["GITHUB_RUN_NUMBER"]
+          size = os.path.getsize("ULH-unsigned.ipa")
+          today = datetime.date.today().isoformat()
+          desc = "Offline lecture hall and tutor. Reads your PDFs, slides, notes and books aloud. No account, no network."
+          app = {
+            "name": "Lecture Hall", "bundleIdentifier": "com.universitylecturehall.ios", "developerName": owner,
+            "subtitle": "Offline lecture hall and tutor", "localizedDescription": desc,
+            "iconURL": f"https://raw.githubusercontent.com/{repo}/main/App/Assets.xcassets/AppIcon.appiconset/icon.png",
+            "tintColor": "14346E", "screenshotURLs": [],
+            "version": ver, "versionDate": today, "downloadURL": f"{base}/ULH-unsigned.ipa", "size": size,
+            "versions": [{"version": ver, "date": today, "localizedDescription": "Automatic build.", "downloadURL": f"{base}/ULH-unsigned.ipa", "size": size, "minOSVersion": "18.0"}]
+          }
+          src = {"name": "University Lecture Hall", "identifier": "com.universitylecturehall.source",
+                 "sourceURL": f"{base}/altstore-source.json", "apps": [app], "news": []}
+          json.dump(src, open("altstore-source.json", "w"), indent=2)
+          PY
+
+      - name: Upload the IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ULH-unsigned-ipa
+          path: |
+            ULH-unsigned.ipa
+            ULH-unsigned.ipa.sha256
+            altstore-source.json
+
+      - name: Publish as the latest release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          prerelease: true
+          target_commitish: ${{ github.sha }}
+          body: |
+            Unsigned iPhone build. It must be signed by a sideloading app before it will run. See INSTALL.md.
+            Source URL for AltStore or SideStore: https://github.com/${{ github.repository }}/releases/download/latest/altstore-source.json
+          files: |
+            ULH-unsigned.ipa
+            ULH-unsigned.ipa.sha256
+            altstore-source.json
+
+      - name: Errors, if any
+        if: failure()
+        run: |
+          {
+            echo "### Compiler and test errors"
+            echo '```'
+            grep -hE "error:|error\b.*:|Fatal|failed" build.log core-test.log 2>/dev/null | sort -u | head -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
